@@ -5,18 +5,15 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::librarynew::Library;
+
 mod dir;
 // mod library;
 mod librarynew;
 mod player;
 
-fn play_at(
-    window: &MainWindow,
-    tracks: &VecModel<Track>,
-    player: &mut player::Player,
-    index: usize,
-) {
-    let Some(track) = tracks.row_data(index) else {
+fn play_at(window: &MainWindow, player: &mut player::Player, index: usize) {
+    let Some(track) = window.global::<PlayerState>().get_tracks().row_data(index) else {
         return;
     };
 
@@ -38,35 +35,20 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let player = Rc::new(RefCell::new(player::new_player()));
 
-    // track stuff
-    let library = Rc::new(RefCell::new(
-        librarynew::Library::open().expect("couldn't open library db"),
-    ));
-
     let init_dirs = dir::list_dirs().unwrap_or_default();
-    let initial_tracks = library.borrow_mut().scan_all(&init_dirs);
 
-    let tracks_thing: Rc<VecModel<Track>> = Rc::new(VecModel::from(initial_tracks));
-
-    main_window
-        .global::<PlayerState>()
-        .set_tracks(ModelRc::from(tracks_thing.clone()));
+    let mut library = Library::open().expect("fuck");
+    library.scan_all(&init_dirs, weak_window.clone());
 
     main_window.global::<PlayerState>().on_select_track({
         let weak_window = weak_window.clone();
-        let tracks_thing = tracks_thing.clone();
         let player = player.clone();
 
         move |index| {
             let Some(window) = weak_window.upgrade() else {
                 return;
             };
-            play_at(
-                &window,
-                &tracks_thing,
-                &mut player.borrow_mut(),
-                index as usize,
-            );
+            play_at(&window, &mut player.borrow_mut(), index as usize);
         }
     });
 
@@ -96,7 +78,6 @@ fn main() -> Result<(), slint::PlatformError> {
 
     main_window.global::<PlayerState>().on_next({
         let weak_window = weak_window.clone();
-        let tracks_thing = tracks_thing.clone();
         let player = player.clone();
 
         move || {
@@ -105,13 +86,10 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             let next = window.global::<PlayerState>().get_selected_index() + 1;
 
-            if next >= 0 && (next as usize) < tracks_thing.row_count() {
-                play_at(
-                    &window,
-                    &tracks_thing,
-                    &mut player.borrow_mut(),
-                    next as usize,
-                );
+            if next >= 0
+                && (next as usize) < window.global::<PlayerState>().get_tracks().row_count()
+            {
+                play_at(&window, &mut player.borrow_mut(), next as usize);
             } else {
                 player.borrow_mut().current = None;
                 window.global::<PlayerState>().set_playing(false);
@@ -122,7 +100,6 @@ fn main() -> Result<(), slint::PlatformError> {
 
     main_window.global::<PlayerState>().on_previous({
         let weak_window = weak_window.clone();
-        let tracks_thing = tracks_thing.clone();
         let player = player.clone();
 
         move || {
@@ -132,12 +109,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let prev = window.global::<PlayerState>().get_selected_index() - 1;
 
             if prev >= 0 {
-                play_at(
-                    &window,
-                    &tracks_thing,
-                    &mut player.borrow_mut(),
-                    prev as usize,
-                );
+                play_at(&window, &mut player.borrow_mut(), prev as usize);
             }
         }
     });
@@ -181,31 +153,38 @@ fn main() -> Result<(), slint::PlatformError> {
         .set_directories(ModelRc::from(dirs_thing.clone()));
 
     main_window.global::<DirsState>().on_add_directory({
-        let library = library.clone();
-        let tracks_thing = tracks_thing.clone();
         let dirs_thing = dirs_thing.clone();
+        let weak_window = weak_window.clone();
 
-        move || match dir::add_dir() {
-            Ok(Some(chosen)) => {
-                dirs_thing.push(chosen.display().to_string().into());
+        move || {
+            let weak_window = weak_window.clone();
 
-                let all_dirs = dir::list_dirs().unwrap_or_default();
-                let new_tracks = library.borrow_mut().scan_all(&all_dirs);
-                tracks_thing.set_vec(new_tracks);
-            }
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("wasn't able to add dir: {e}");
+            let mut library = Library::open().expect("fuck");
+
+            match dir::add_dir() {
+                Ok(Some(chosen)) => {
+                    dirs_thing.push(chosen.display().to_string().into());
+
+                    let all_dirs = dir::list_dirs().unwrap_or_default();
+                    std::thread::spawn(move || {
+                        library.scan_all(&all_dirs, weak_window);
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("wasn't able to add dir: {e}");
+                }
             }
         }
     });
 
     main_window.global::<DirsState>().on_rm_directory({
-        let library = library.clone();
-        let tracks_thing = tracks_thing.clone();
         let dirs_thing = dirs_thing.clone();
+        let weak_window = weak_window.clone();
 
         move |index| {
+            let weak_window = weak_window.clone();
+            let mut library = Library::open().expect("fuck");
             let index = index as usize;
 
             match dir::rm_dir(index) {
@@ -213,8 +192,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     dirs_thing.remove(index);
 
                     let all_dirs = dir::list_dirs().unwrap_or_default();
-                    let new_tracks = library.borrow_mut().scan_all(&all_dirs);
-                    tracks_thing.set_vec(new_tracks);
+                    std::thread::spawn(move || {
+                        library.scan_all(&all_dirs, weak_window);
+                    });
                 }
                 Err(e) => {
                     eprintln!("wasn't able to remove dir: {e}");
@@ -224,13 +204,15 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     main_window.global::<DirsState>().on_rl_dirs({
-        let library = library.clone();
-        let tracks_thing = tracks_thing.clone();
+        let weak_window = weak_window.clone();
 
         move || {
+            let weak_window = weak_window.clone();
+            let mut library = Library::open().expect("fuck");
             let all_dirs = dir::list_dirs().unwrap_or_default();
-            let new_tracks = library.borrow_mut().scan_all(&all_dirs);
-            tracks_thing.set_vec(new_tracks);
+            std::thread::spawn(move || {
+                library.scan_all(&all_dirs, weak_window);
+            });
         }
     });
 

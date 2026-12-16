@@ -1,7 +1,8 @@
-use crate::Track;
+use crate::{MainWindow, PlayerState, Track};
 use directories::BaseDirs;
 use lofty::prelude::*;
 use rusqlite::{Connection, params};
+use slint::{ComponentHandle, ModelRc, VecModel, Weak};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -148,12 +149,16 @@ impl Library {
         rows.collect()
     }
 
-    pub fn scan_all(&mut self, dirs: &[PathBuf]) -> Vec<Track> {
+    pub fn scan_all(&mut self, dirs: &[PathBuf], weak_window: Weak<MainWindow>) {
         match self.try_scan(dirs) {
-            Ok(tracks) => tracks,
+            Ok(tracks) => {
+                weak_window.upgrade_in_event_loop(|main| {
+                    main.global::<PlayerState>()
+                        .set_tracks(ModelRc::new(VecModel::from(tracks)));
+                });
+            }
             Err(e) => {
                 eprintln!("library scan failed {e}");
-                Vec::new()
             }
         }
     }
